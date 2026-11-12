@@ -292,8 +292,10 @@ class ContainerLauncherCodeVolumeReuseTest {
                 mock(LaunchedContainerAwsEnv.class), mock(LambdaExecutionRoleCredentials.class), null, null,
                 mock(DockerExitEvents.class));
 
+        LambdaFunction function = fn("sha");
+        function.setCodeLocalPath("/app/data/lambda-code/orders");
         assertThrows(IllegalStateException.class,
-                () -> real.populateCodeVolume("vol", fn("sha"), "img"));
+                () -> real.populateCodeVolume("vol", function, "img"));
 
         ArgumentCaptor<String> name = ArgumentCaptor.forClass(String.class);
         verify(builder).withName(name.capture());
