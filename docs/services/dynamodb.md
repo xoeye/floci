@@ -192,6 +192,9 @@ records do not age out. Four settings bring a stream closer to AWS. Each is off 
 - `FLOCI_SERVICES_DYNAMODB_STREAM_SHARD_COUNT` gives each stream that many open shards. An item's
   changes go to the shard its partition key picks, so they stay in order, as on AWS, where each table
   partition writes to a shard of its own. Changes to different items can land on different shards.
+  A Lambda event source mapping invokes its function for each shard concurrently, with at most one
+  batch in flight per shard, as Lambda does with a `ParallelizationFactor` of 1, so the records of one
+  shard are still delivered in order.
 - `FLOCI_SERVICES_DYNAMODB_STREAM_SHARD_ROLLOVER_SECONDS` closes each open shard once it has been
   open that long, and a child shard, whose `ParentShardId` names it, takes its keys. A consumer reads
   a parent to its end before its children, as Floci's Lambda event source mappings, EventBridge Pipes
