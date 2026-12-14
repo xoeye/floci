@@ -433,11 +433,23 @@ class ContainerLauncherTest {
         Files.writeString(codePath.resolve("handler.py"), "def handler(event, context):\n    return {}\n");
         LambdaFunction fn = new LambdaFunction();
         fn.setFunctionName(name);
+        fn.setFunctionArn("arn:aws:lambda:us-east-1:000000000000:function:" + name);
         fn.setRuntime("python3.12");
         fn.setHandler("handler.handler");
         fn.setCodeLocalPath(codePath.toString());
         fn.setLayers(Stream.of(layers).map(LambdaLayerVersion::getLayerVersionArn).toList());
         return fn;
+    }
+
+    /** Runs one cleanup sweep with the grace period already elapsed for every queued volume. */
+    private void sweepPastGracePeriod() {
+        long originalGrace = ContainerLauncher.VOLUME_CLEANUP_GRACE_MS;
+        try {
+            ContainerLauncher.VOLUME_CLEANUP_GRACE_MS = -1;
+            launcher.cleanupSupersededVolumes();
+        } finally {
+            ContainerLauncher.VOLUME_CLEANUP_GRACE_MS = originalGrace;
+        }
     }
 
     /** Launches each function with the code-volume threshold at 8 KiB, so small test files cross it. */
@@ -2291,6 +2303,98 @@ class ContainerLauncherTest {
         assertNull(optVolumeMount(captureRealContainerSpec()), "a small layer keeps the direct copy");
         assertEquals(1, capturedRemotePaths.stream().filter("/opt"::equals).count());
         verify(lifecycleManager, never()).ensureVolume(any());
+    }
+
+    @Test
+    void cleanupSupersededVolumes_removesALayerVolume_onceItsOnlyFunctionMovesToNewLayers() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        LambdaLayerVersion depsV3 = publishedLayer("deps", 3, 16 * 1024);
+        LambdaLayerVersion depsV4 = publishedLayer("deps", 4, 16 * 1024);
+        LambdaFunction fn = functionWithLayers("moving-fn", depsV3);
+        String oldVolume = ContainerLauncher.layerVolumeName(config, List.of(depsV3));
+        String newVolume = ContainerLauncher.layerVolumeName(config, List.of(depsV4));
+
+        launchWithEightKibThreshold(fn);
+        fn.setLayers(List.of(depsV4.getLayerVersionArn()));
+        launchWithEightKibThreshold(fn);
+
+        launcher.cleanupSupersededVolumes();
+        verify(lifecycleManager, never()).removeVolume(oldVolume);
+        sweepPastGracePeriod();
+        verify(lifecycleManager).removeVolume(oldVolume);
+        verify(lifecycleManager, never()).removeVolume(newVolume);
+    }
+
+    @Test
+    void cleanupSupersededVolumes_keepsALayerVolume_whileAnotherFunctionStillUsesIt() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        when(lifecycleManager.volumeExists(anyString())).thenReturn(true);
+        LambdaLayerVersion depsV3 = publishedLayer("deps", 3, 16 * 1024);
+        LambdaLayerVersion depsV4 = publishedLayer("deps", 4, 16 * 1024);
+        LambdaFunction moving = functionWithLayers("moving-fn", depsV3);
+        LambdaFunction staying = functionWithLayers("staying-fn", depsV3);
+        String sharedVolume = ContainerLauncher.layerVolumeName(config, List.of(depsV3));
+
+        launchWithEightKibThreshold(moving, staying);
+        moving.setLayers(List.of(depsV4.getLayerVersionArn()));
+        launchWithEightKibThreshold(moving);
+        sweepPastGracePeriod();
+
+        verify(lifecycleManager, never()).removeVolume(sharedVolume);
+    }
+
+    @Test
+    void cleanupSupersededVolumes_keepsALayerVolume_thatAFunctionMovedOntoAfterItWasQueued() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        when(lifecycleManager.volumeExists(anyString())).thenReturn(true);
+        LambdaLayerVersion depsV3 = publishedLayer("deps", 3, 16 * 1024);
+        LambdaLayerVersion depsV4 = publishedLayer("deps", 4, 16 * 1024);
+        LambdaFunction leaving = functionWithLayers("leaving-fn", depsV3);
+        LambdaFunction arriving = functionWithLayers("arriving-fn", depsV4);
+        String volume = ContainerLauncher.layerVolumeName(config, List.of(depsV3));
+
+        launchWithEightKibThreshold(leaving, arriving);
+        leaving.setLayers(List.of(depsV4.getLayerVersionArn()));
+        arriving.setLayers(List.of(depsV3.getLayerVersionArn()));
+        launchWithEightKibThreshold(leaving, arriving);
+        sweepPastGracePeriod();
+
+        verify(lifecycleManager, never()).removeVolume(volume);
+    }
+
+    @Test
+    void cleanupSupersededVolumes_removesALayerVolume_onceItsFunctionDropsItsLayers() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        LambdaLayerVersion deps = publishedLayer("deps", 3, 16 * 1024);
+        LambdaFunction fn = functionWithLayers("dropping-fn", deps);
+        String volume = ContainerLauncher.layerVolumeName(config, List.of(deps));
+
+        launchWithEightKibThreshold(fn);
+        fn.setLayers(List.of());
+        launchWithEightKibThreshold(fn);
+        sweepPastGracePeriod();
+
+        verify(lifecycleManager).removeVolume(volume);
+    }
+
+    @Test
+    void cleanupSupersededVolumes_keepsTheLayerVolumesOfEveryVersionInUse() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        when(lifecycleManager.volumeExists(anyString())).thenReturn(true);
+        LambdaLayerVersion depsV3 = publishedLayer("deps", 3, 16 * 1024);
+        LambdaLayerVersion depsV4 = publishedLayer("deps", 4, 16 * 1024);
+        LambdaFunction published = functionWithLayers("versioned-fn", depsV3);
+        published.setFunctionArn(published.getFunctionArn() + ":1");
+        published.setVersion("1");
+        LambdaFunction latest = functionWithLayers("versioned-fn-latest", depsV4);
+        latest.setFunctionName("versioned-fn");
+        latest.setFunctionArn("arn:aws:lambda:us-east-1:000000000000:function:versioned-fn");
+
+        launchWithEightKibThreshold(published, latest, published, latest);
+        sweepPastGracePeriod();
+
+        verify(lifecycleManager, never()).removeVolume(ContainerLauncher.layerVolumeName(config, List.of(depsV3)));
+        verify(lifecycleManager, never()).removeVolume(ContainerLauncher.layerVolumeName(config, List.of(depsV4)));
     }
 
     @Test

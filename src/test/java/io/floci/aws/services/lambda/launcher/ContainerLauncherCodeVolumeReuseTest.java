@@ -14,6 +14,7 @@ import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.lambda.LambdaLayerService;
 import io.floci.aws.services.lambda.model.LambdaFunction;
+import io.floci.aws.services.lambda.model.LambdaLayerVersion;
 import io.floci.aws.services.lambda.runtime.RuntimeApiServerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -84,6 +86,11 @@ class ContainerLauncherCodeVolumeReuseTest {
             }
             populated.add(volName);
         }
+
+        @Override
+        void populateLayerVolume(String volName, LambdaFunction fn, List<LambdaLayerVersion> layers, String image) {
+            populated.add(volName);
+        }
     }
 
     @BeforeEach
@@ -117,6 +124,36 @@ class ContainerLauncherCodeVolumeReuseTest {
         fn.setFunctionName("orders");
         fn.setCodeSha256(sha);
         return fn;
+    }
+
+    private static LambdaLayerVersion layer(String name, long version) {
+        LambdaLayerVersion layer = new LambdaLayerVersion();
+        layer.setLayerVersionArn("arn:aws:lambda:us-east-1:000000000000:layer:" + name + ":" + version);
+        layer.setCodeSha256(name + "-sha-" + version);
+        return layer;
+    }
+
+    @Test
+    void cleanupRequeuesAnUnusedLayerVolume_whileALaunchStillHoldsIt() {
+        LambdaFunction function = fn("sha");
+        function.setFunctionArn("arn:aws:lambda:us-east-1:000000000000:function:orders");
+        LambdaLayerVersion depsV3 = layer("deps", 3);
+        EmulatorConfig config = config(null);
+        String held = ContainerLauncher.layerVolumeName(config, List.of(depsV3));
+        long originalGrace = ContainerLauncher.VOLUME_CLEANUP_GRACE_MS;
+        try {
+            // The first resolve stands in for a launch that has not reached create(): it holds an
+            // in-flight reference while the function moves to new layers.
+            launcher.ensureLayerVolume(function, List.of(depsV3), "img");
+            launcher.ensureLayerVolume(function, List.of(layer("deps", 4)), "img");
+            ContainerLauncher.VOLUME_CLEANUP_GRACE_MS = -1;
+            launcher.cleanupSupersededVolumes();
+        } finally {
+            ContainerLauncher.VOLUME_CLEANUP_GRACE_MS = originalGrace;
+        }
+
+        verify(lifecycleManager, never()).removeVolume(held);
+        assertEquals(1, launcher.inFlightCount(held));
     }
 
     private void writeMarker(String vol) throws Exception {

@@ -263,6 +263,7 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         // must be visible in the catch block below to release its in-flight reference on any
         // failure path, not just the one where useCodeVolume's block itself throws.
         String reservedCodeVolume = null;
+        String reservedLayerVolume = null;
         Optional<SessionCreds> roleCredentials = Optional.empty();
         try {
 
@@ -417,7 +418,10 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         List<LambdaLayerVersion> layers = resolvedLayers.copyable();
         boolean useLayerVolume = useLayerVolume(layers);
         if (useLayerVolume) {
-            specBuilder.withNamedVolume(ensureLayerVolume(fn, layers, image), OPT_DIR, true);
+            reservedLayerVolume = ensureLayerVolume(fn, layers, image);
+            specBuilder.withNamedVolume(reservedLayerVolume, OPT_DIR, true);
+        } else {
+            forgetLayerVolume(fn);
         }
 
         ContainerSpec spec = specBuilder.build();
@@ -431,6 +435,8 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         // this point, and null it out so the catch block below doesn't release it a second time.
         releaseCodeVolumeReference(reservedCodeVolume);
         reservedCodeVolume = null;
+        releaseCodeVolumeReference(reservedLayerVolume);
+        reservedLayerVolume = null;
 
         // Copy code into container via Docker API tar stream (works inside Docker too).
         // Hot-reload functions skip the tar-copy — the bind-mount already wires the host path.
@@ -569,6 +575,7 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
             // null by then); otherwise the failure happened before Docker ever saw the volume, so
             // its in-flight reference must be released here or cleanup would wait on it forever.
             releaseCodeVolumeReference(reservedCodeVolume);
+            releaseCodeVolumeReference(reservedLayerVolume);
             RuntimeApiServerFactory.stopBeforeRelease(runtimeApiServer);
             try {
                 runtimeApiServerFactory.release(runtimeApiServer);
@@ -905,6 +912,14 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
      */
     private final ConcurrentHashMap<String, AtomicInteger> volumesInFlight =
             new ConcurrentHashMap<>();
+
+    /**
+     * Each function version's current layer volume, keyed by its qualified ARN: versions of one
+     * function can list different layers. Functions with the same ordered layers share a volume, so
+     * a layer volume is superseded once no entry here names it, which the sweep checks before deleting.
+     */
+    private final ConcurrentHashMap<String, String> layerVolumeByFunction = new ConcurrentHashMap<>();
+
     /** Non-final and package-private, like {@link #CODE_VOLUME_MIN_BYTES}, so tests can shrink it
      *  instead of waiting out a real 60s window (restore it in a finally). */
     static long VOLUME_CLEANUP_GRACE_MS = 60_000L;
@@ -1032,6 +1047,13 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
                 if (stillQueuedAt == null || stillQueuedAt > cutoff) {
                     continue;
                 }
+                // A layer volume is queued without its lock when one function moves off it, so
+                // another function may have moved onto it since. Moving onto it takes this lock,
+                // so the reference seen here is current.
+                if (layerVolumeByFunction.containsValue(volName)) {
+                    volumesPendingCleanup.remove(volName, stillQueuedAt);
+                    continue;
+                }
                 AtomicInteger inFlight = volumesInFlight.get(volName);
                 if (inFlight != null && inFlight.get() > 0) {
                     // A launch has resolved this volume but hasn't handed it to Docker yet, so no
@@ -1084,7 +1106,11 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         return count == null ? 0 : count.get();
     }
 
-    /** {@link #ensureCodeVolume} for an ordered set of layer versions, shared and never superseded. */
+    /**
+     * {@link #ensureCodeVolume} for an ordered set of layer versions, shared by every function listing
+     * them. Records the volume as {@code fn}'s and queues the one it replaces, which the sweep deletes
+     * only if no function still names it.
+     */
     String ensureLayerVolume(LambdaFunction fn, List<LambdaLayerVersion> layers, String image) {
         String volName = layerVolumeName(config, layers);
         Object lock = codeVolumeLocks.computeIfAbsent(volName, k -> new Object());
@@ -1101,8 +1127,27 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
                 }
                 populatedCodeVolumes.add(volName);
             }
+            volumesPendingCleanup.remove(volName);
+            layerVolumeByFunction.compute(fn.getFunctionArn(), (arn, previous) -> {
+                if (previous != null && !previous.equals(volName)) {
+                    volumesPendingCleanup.put(previous, System.currentTimeMillis());
+                }
+                return volName;
+            });
+            volumesInFlight.computeIfAbsent(volName, k -> new AtomicInteger()).incrementAndGet();
         }
         return volName;
+    }
+
+    /** Queues {@code fn}'s layer volume for cleanup once its layers no longer use one. */
+    private void forgetLayerVolume(LambdaFunction fn) {
+        if (layerVolumeByFunction.isEmpty()) {
+            return;
+        }
+        String previous = layerVolumeByFunction.remove(fn.getFunctionArn());
+        if (previous != null) {
+            volumesPendingCleanup.put(previous, System.currentTimeMillis());
+        }
     }
 
     void populateCodeVolume(String volName, LambdaFunction fn, String image) {
