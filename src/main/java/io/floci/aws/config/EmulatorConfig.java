@@ -4230,6 +4230,15 @@ public interface EmulatorConfig {
         @WithDefault("true")
         boolean layerVolumesEnabled();
 
+        /**
+         * When true, layer volumes are filled in the background on create, configuration update and
+         * startup, not on the first cold start.
+         *
+         * Env var: FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_PREFILL
+         */
+        @WithDefault("false")
+        boolean layerVolumesPrefill();
+
         @WithDefault("300")
         int containerIdleTimeoutSeconds();
 
