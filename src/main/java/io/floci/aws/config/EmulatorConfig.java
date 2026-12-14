@@ -4160,11 +4160,11 @@ public interface EmulatorConfig extends FlociCoreConfig {
 
         /**
          * When true, layers totalling at least 32 MiB are mounted read-only at /opt from a shared
-         * volume instead of being copied into every container. Off by default: /opt becomes read-only.
+         * volume instead of being copied into every container. /opt is then read-only, as on AWS.
          *
          * Env var: FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_ENABLED
          */
-        @WithDefault("false")
+        @WithDefault("true")
         boolean layerVolumesEnabled();
 
         @WithDefault("300")
