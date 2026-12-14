@@ -68,6 +68,7 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
@@ -198,6 +199,7 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
     @PreDestroy
     void shutdown() {
         volumeCleanupScheduler.shutdownNow();
+        prefillExecutor.shutdownNow();
     }
 
     public ContainerHandle launch(LambdaFunction fn) {
@@ -927,6 +929,10 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
             Executors.newSingleThreadScheduledExecutor(
                     r -> { Thread t = new Thread(r, "floci-code-volume-cleanup"); t.setDaemon(true); return t; });
 
+    /** One fill at a time, so a burst of deploys doesn't take every populate permit. */
+    final ExecutorService prefillExecutor = Executors.newSingleThreadExecutor(
+            r -> { Thread t = new Thread(r, "floci-layer-volume-prefill"); t.setDaemon(true); return t; });
+
     /**
      * Returns the name of a read-only Docker volume holding this function's {@code /var/task} code,
      * populating it once (per code version) on first use. Populating streams the code into a
@@ -1391,6 +1397,27 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         }
         return codeVolumeNamePrefix(config) + "layers-" + Digests.sha256Hex(key.toString()).substring(0, 24)
                 + namespaceDisambiguator(config);
+    }
+
+    /** Fills {@code fn}'s layer volume in the background; a launch mid-fill waits on the same lock. */
+    @Override
+    public void prepare(LambdaFunction fn) {
+        if ("Image".equals(fn.getPackageType())) {
+            return;
+        }
+        prefillExecutor.execute(() -> {
+            try {
+                List<LambdaLayerVersion> layers = resolveLayers(fn).copyable();
+                if (useLayerVolume(layers)) {
+                    String image = ecrRegistryManager.rewriteImageUri(imageResolver.resolve(fn.getRuntime()));
+                    // No container follows a prefill to take over the in-flight reference.
+                    releaseCodeVolumeReference(ensureLayerVolume(fn, layers, image));
+                }
+            } catch (RuntimeException e) {
+                LOG.warnv("Could not prefill the layer volume for function {0}: {1}",
+                        fn.getFunctionName(), e.getMessage());
+            }
+        });
     }
 
     /** A read-only /opt has no room for the /opt/aws-config mountpoint, so those functions copy their layers. */

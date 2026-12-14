@@ -2263,6 +2263,36 @@ class ContainerLauncherTest {
     }
 
     @Test
+    void prepare_populatesTheLayerVolume_soTheFirstLaunchOnlyMountsIt() throws Exception {
+        when(config.services().lambda().layerVolumesEnabled()).thenReturn(true);
+        when(lifecycleManager.volumeExists(anyString())).thenReturn(true);
+        LambdaLayerVersion deps = publishedLayer("deps", 3, 16 * 1024);
+        LambdaFunction fn = functionWithLayers("prefilled-fn", deps);
+
+        long original = ContainerLauncher.CODE_VOLUME_MIN_BYTES;
+        try {
+            ContainerLauncher.CODE_VOLUME_MIN_BYTES = 8 * 1024;
+            launcher.prepare(fn);
+            launcher.prefillExecutor.shutdown();
+            assertTrue(launcher.prefillExecutor.awaitTermination(10, TimeUnit.SECONDS));
+        } finally {
+            ContainerLauncher.CODE_VOLUME_MIN_BYTES = original;
+        }
+        assertEquals(1, capturedRemotePaths.stream().filter("/opt"::equals).count(),
+                "prepare should copy the layer into the populate helper");
+        verify(lifecycleManager, times(1)).create(any()); // the populate helper only
+        assertEquals(0, launcher.inFlightCount(ContainerLauncher.layerVolumeName(config, List.of(deps))),
+                "a prefill starts no container, so it must not leave the volume held against cleanup");
+
+        launchWithEightKibThreshold(fn);
+
+        assertEquals(ContainerLauncher.layerVolumeName(config, List.of(deps)),
+                optVolumeMount(captureRealContainerSpec()).getSource());
+        assertEquals(1, capturedRemotePaths.stream().filter("/opt"::equals).count(),
+                "the launch should mount the prefilled volume, not copy the layer again");
+    }
+
+    @Test
     void launchFunction_copiesLayersIntoEveryContainer_whenLayerVolumesDisabled() throws Exception {
         LambdaLayerVersion deps = publishedLayer("deps", 3, 16 * 1024);
         LambdaLayerVersion shared = publishedLayer("shared", 1, 16 * 1024);
