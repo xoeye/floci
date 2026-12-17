@@ -179,6 +179,8 @@ floci:
       docker-flags: ""
       scale-cpu-with-memory: false
       honour-architectures: false
+      layer-volumes-enabled: true
+      layer-volumes-prefill: false
       zip-max-entries: 100000
       async-retry-delay-seconds: 1
       durable-sweep-enabled: true

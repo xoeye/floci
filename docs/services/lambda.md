@@ -240,6 +240,18 @@ the other modes return none. `PublishVersion` copies the setting of `$LATEST` in
 which then keeps its own. Floci stores the setting only: every function runs on the image its
 `Runtime` names, whatever the mode.
 
+### Invoked Function ARN
+
+The runtime receives the ARN the function was invoked by in `Lambda-Runtime-Invoked-Function-Arn`
+(`context.invoked_function_arn` in Python, `context.invokedFunctionArn` in Node.js), and extensions
+receive it as the INVOKE event's `invokedFunctionArn`. As on AWS, it keeps the qualifier of the request:
+invoking `my-fn:live` reports `arn:aws:lambda:us-east-1:000000000000:function:my-fn:live`, also when the
+alias routes the call to another version through `AdditionalVersionWeights`, invoking `my-fn:1` reports
+`...:function:my-fn:1`, and an unqualified invoke reports the unqualified ARN. This holds for every caller:
+`Invoke`, asynchronous retries, function URLs, event source mappings whose `FunctionName` names an alias
+or version, and service integrations that target a qualified ARN. Containers are still kept per version,
+so two aliases of the same version share warm containers.
+
 ### Asynchronous Invocation Retries and Dead-Letter Queues
 
 An asynchronous invocation (`InvocationType: Event`) answers `202` immediately and runs on the background
@@ -829,6 +841,8 @@ Configuration resource reads and `ListFunctionsByCodeSigningConfig` return
 | `FLOCI_SERVICES_LAMBDA_EPHEMERAL` | `false` | Remove containers after each invocation |
 | `FLOCI_SERVICES_LAMBDA_RECONCILE_CONTAINERS_ON_STARTUP` | `true` | Reclaim owned Docker containers from previous runs at startup and retry incomplete cleanup on cold starts; disable when deployments share the same owner identity |
 | `FLOCI_SERVICES_LAMBDA_HONOUR_ARCHITECTURES` | `false` | Select each function's declared architecture for Docker image pulls and containers |
+| `FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_ENABLED` | `true` | Mount large layers read-only at `/opt` from a volume populated once, instead of copying them into every container. See the note below |
+| `FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_PREFILL` | `false` | With layer volumes enabled, fill them in the background on `CreateFunction`, `UpdateFunctionConfiguration` and at startup, instead of on the first cold start |
 | `FLOCI_SERVICES_LAMBDA_DEFAULT_MEMORY_MB` | `128` | Default function memory (MB) |
 | `FLOCI_SERVICES_LAMBDA_DEFAULT_TIMEOUT_SECONDS` | `3` | Default function timeout (seconds) |
 | `FLOCI_SERVICES_LAMBDA_DURABLE_SWEEP_ENABLED` | `true` | Fire durable execution timers (waits, step retries, execution timeouts, retention expiry) |
@@ -899,6 +913,21 @@ Configuration resource reads and `ListFunctionsByCodeSigningConfig` return
     The temporary copy helper is removed without a stop grace period once copying
     finishes or fails. It runs no Lambda code; actual execution environments retain
     their normal shutdown and extension-drain behavior.
+
+    Layers totalling at least 32 MB get the same treatment: they are populated once into a
+    read-only volume, mounted at `/opt`, and count against the same populate cap. Functions
+    listing the same layer versions in the same order share the volume, and `/opt` is then
+    read-only, as on AWS. Smaller layers, and functions using `aws-config-path` (whose mount
+    lives under `/opt`), are copied into each container. Set
+    `FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_ENABLED=false` to copy every layer.
+    With `FLOCI_SERVICES_LAMBDA_LAYER_VOLUMES_PREFILL=true`, the volume is filled in the background
+    when the function is created or reconfigured, and at startup for existing functions. An
+    invocation that arrives during the fill waits for it.
+
+    A code volume is removed after a grace period once a redeploy replaces it, and a layer
+    volume once no function version uses it. Volumes left by deleted functions or by a
+    previous Floci run are not removed automatically; reclaim them with
+    `docker volume prune --filter label=floci=true`.
 
 !!! note "Cleanup after an unclean Docker shutdown"
     At startup, Floci removes running and exited Lambda containers left by a previous run,
@@ -1584,7 +1613,7 @@ aws lambda update-function-code \
 
 Connect Lambda to SQS, Kinesis, or DynamoDB Streams. Self-managed Apache Kafka event source mappings are accepted, validated, persisted, and returned on the wire, but Floci does not run an active Kafka consumer poller:
 
-For DynamoDB Streams mappings, Floci retries failed batches with exponential backoff, honors `MaximumRetryAttempts` and `MaximumRecordAgeInSeconds`, and sends discarded batches to configured SQS, SNS, or S3 `DestinationConfig.OnFailure` destinations. With `BisectBatchOnFunctionError`, a batch that fails with a function error is split in half and retried, narrowing it down to the failing record, which then follows the normal retry and record age rules. Splits do not count as retry attempts, and only function errors split: throttles do not, and a partial batch response retries from the reported record. If the OnFailure destination refuses a discarded batch, Floci logs the failure, drops the batch and advances past it. Whatever `FLOCI_SERVICES_DYNAMODB_STREAM_RETENTION_ENABLED` says, a mapping never delivers a stream record more than 24 hours old, as on AWS, where the stream has dropped it by then. Such records at the head of a batch are skipped without an OnFailure record, when a batch is first read and when its retry is due, and the records after them follow as a new batch with fresh retries. With the defaults (`-1` or unset), a record that keeps failing holds its shard back until it is 24 hours old, plus at most one retry backoff.
+For DynamoDB Streams mappings, each shard is polled on its own thread with at most one batch in flight, and keeps reading as long as batches are consumed, as Lambda does, so a backlog is delivered batch after batch without waiting `FLOCI_SERVICES_LAMBDA_POLL_INTERVAL_MS` between batches; a shard waits for the next poll once it is drained, a batch fails or the function is throttled. Floci retries failed batches with exponential backoff, honors `MaximumRetryAttempts` and `MaximumRecordAgeInSeconds`, and sends discarded batches to configured SQS, SNS, or S3 `DestinationConfig.OnFailure` destinations. With `BisectBatchOnFunctionError`, a batch that fails with a function error is split in half and retried, narrowing it down to the failing record, which then follows the normal retry and record age rules. Splits do not count as retry attempts, and only function errors split: throttles do not, and a partial batch response retries from the reported record. If the OnFailure destination refuses a discarded batch, Floci logs the failure, drops the batch and advances past it. Whatever `FLOCI_SERVICES_DYNAMODB_STREAM_RETENTION_ENABLED` says, a mapping never delivers a stream record more than 24 hours old, as on AWS, where the stream has dropped it by then. Such records at the head of a batch are skipped without an OnFailure record, when a batch is first read and when its retry is due, and the records after them follow as a new batch with fresh retries. With the defaults (`-1` or unset), a record that keeps failing holds its shard back until it is 24 hours old, plus at most one retry backoff.
 
 For Kinesis mappings, a function error leaves the shard checkpoint in place and the same batch is retried with exponential backoff. With `FunctionResponseTypes: ["ReportBatchItemFailures"]`, a partial batch response moves the checkpoint up to the lowest reported record and retries from there, and a malformed response retries the whole batch. Each of these retries counts toward `MaximumRetryAttempts`; when a partial batch response moves the checkpoint forward, the attempts count again from the new checkpoint, as they do for DynamoDB Streams. When the attempts run out, or a failed batch is older than `MaximumRecordAgeInSeconds`, Floci discards the batch: it sends one invocation record with a `KinesisBatchInfo` block to the SQS, SNS, or S3 `DestinationConfig.OnFailure` destination, if one is set, moves the checkpoint past the batch and goes on with the next records of the shard. If the destination refuses the record, Floci logs the failure and discards the batch all the same. With the defaults (`-1` or unset) a failing batch is retried until it succeeds. A throttle leaves the checkpoint in place, without a backoff and without using an attempt, until the batch is older than `MaximumRecordAgeInSeconds`: then it is discarded the same way, with an `approximateInvokeCount` of the invocations that ran. The record age is checked only when an invoke fails or is throttled, so records are not dropped before their first invoke. With `BisectBatchOnFunctionError`, a batch that fails with a function error is split in half and retried, as for DynamoDB Streams, narrowing it down to the failing record, which then follows the normal retry and record age rules. Splits do not count as retry attempts, and a batch already older than `MaximumRecordAgeInSeconds` is discarded rather than split. `FunctionResponseTypes` can be set or cleared on an existing mapping with `UpdateEventSourceMapping`.
 

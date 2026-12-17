@@ -330,8 +330,8 @@ class DynamoDbStreamsEventSourcePollerTest {
     }
 
     /**
-     * Hard happens-after barrier: re-kick until a SECOND fetch is observed. {@code activePolls} serializes
-     * polls per ESM, so fetch #2 cannot begin until poll #1's finally-block ran, so poll #1 is fully complete.
+     * Hard happens-after barrier: re-kick until a SECOND fetch is observed. {@code activeShardPolls} serializes
+     * polls per shard, so fetch #2 cannot begin until poll #1's finally-block ran, so poll #1 is fully complete.
      */
     private void awaitPollCompletedViaSecondFetch(DynamoDbStreamsEventSourcePoller p, EventSourceMapping esm) {
         long deadline = System.currentTimeMillis() + 5000;
@@ -833,10 +833,10 @@ class DynamoDbStreamsEventSourcePollerTest {
         p.pollAndInvoke(esm);
         // Verify invoke was called for attempt 1
         verify(executorService, timeout(2000)).invoke(any(), any(byte[].class), eq(InvocationType.RequestResponse));
-        // Wait for poll 1 to finish by ensuring activePolls is released
+        // Wait for poll 1 to finish by ensuring its listing and shard polls are released
         long deadline = System.currentTimeMillis() + 3000;
         while (System.currentTimeMillis() < deadline) {
-            if (p.activePolls.isEmpty()) {
+            if (idle(p)) {
                 break;
             }
             Thread.sleep(25);
@@ -1096,7 +1096,7 @@ class DynamoDbStreamsEventSourcePollerTest {
 
         long deadline = System.currentTimeMillis() + 3000;
         while (System.currentTimeMillis() < deadline) {
-            if (p.activePolls.isEmpty()) {
+            if (idle(p)) {
                 break;
             }
             Thread.sleep(25);
@@ -1152,7 +1152,7 @@ class DynamoDbStreamsEventSourcePollerTest {
 
         long deadline = System.currentTimeMillis() + 3000;
         while (System.currentTimeMillis() < deadline) {
-            if (p.activePolls.isEmpty()) {
+            if (idle(p)) {
                 break;
             }
             Thread.sleep(25);
@@ -1271,7 +1271,7 @@ class DynamoDbStreamsEventSourcePollerTest {
 
         long deadline = System.currentTimeMillis() + 3000;
         while (System.currentTimeMillis() < deadline) {
-            if (p.activePolls.isEmpty()) {
+            if (idle(p)) {
                 break;
             }
             Thread.sleep(25);
@@ -1651,7 +1651,9 @@ class DynamoDbStreamsEventSourcePollerTest {
         stream.add(ddbRecord("s9", "INSERT", "{}"));
         pollOnce(p, esm);
 
-        assertEquals(List.of("s5", "s6", "s7", "s8", "s9"), invocations.get(1),
+        // The second poll drains past the filtered window into a full-size fetch of [s5..s8].
+        assertEquals(List.of(List.of("s5", "s6", "s7", "s8"), List.of("s5", "s6", "s7", "s8"),
+                        List.of("s5", "s6", "s7", "s8", "s9")), invocations,
                 "the trimmed checkpoint refetches the horizon at the full BatchSize");
     }
 
@@ -1686,6 +1688,72 @@ class DynamoDbStreamsEventSourcePollerTest {
         assertEquals(List.of(List.of("s1", "s2", "s3", "s4"), List.of("s1", "s2", "s3", "s4")), invocations);
     }
 
+    /** As Lambda does, a poll keeps reading the shard after each consumed batch until it is drained. */
+    @Test
+    void onePollDeliversConsecutiveBatchesUntilTheShardIsDrained() throws Exception {
+        stubStream("s1", "s2", "s3", "s4", "s5");
+        List<List<String>> invocations = recordInvocations(seqs -> new InvokeResult());
+        EventSourceMapping esm = filterEsm();
+        esm.setBatchSize(2);
+        DynamoDbStreamsEventSourcePoller p = pollerWith(mock(EsmStore.class));
+
+        pollOnce(p, esm);
+
+        assertEquals(List.of(List.of("s1", "s2"), List.of("s3", "s4"), List.of("s5")), invocations);
+        assertEquals("s5", checkpoint(esm));
+    }
+
+    @Test
+    void onePollDrainsEveryShard() throws Exception {
+        stubFunction();
+        List<List<String>> invocations = recordInvocations(seqs -> new InvokeResult());
+        FakeStreamReader streams = new FakeStreamReader(CheckpointLifetime.PROCESS);
+        List<DynamoDbStreamReader.Record> busy = streams.shard("busy", null);
+        for (String seq : List.of("a1", "a2", "a3", "a4", "a5")) {
+            busy.add(ddbRecord(seq, "INSERT", "{}"));
+        }
+        streams.shard("quiet", null).add(ddbRecord("b1", "INSERT", "{}"));
+        EventSourceMapping esm = filterEsm();
+        esm.setBatchSize(2);
+        DynamoDbStreamsEventSourcePoller p = pollerOver(streams, esmStore);
+
+        pollOnce(p, esm);
+
+        assertEquals(List.of(List.of("a1", "a2"), List.of("a3", "a4"), List.of("a5")), batchesOf(invocations, "a"));
+        assertEquals(List.of(List.of("b1")), batchesOf(invocations, "b"));
+    }
+
+    @Test
+    void aThrottledShardWaitsForTheNextPollWhileAnotherShardKeepsDraining() throws Exception {
+        stubFunction();
+        List<List<String>> invocations = recordInvocations(seqs -> {
+            if (seqs.contains("b1")) {
+                throw new AwsException("TooManyRequestsException", "Rate exceeded", 429);
+            }
+            return new InvokeResult();
+        });
+        FakeStreamReader streams = new FakeStreamReader(CheckpointLifetime.PROCESS);
+        List<DynamoDbStreamReader.Record> busy = streams.shard("busy", null);
+        for (String seq : List.of("a1", "a2", "a3", "a4", "a5")) {
+            busy.add(ddbRecord(seq, "INSERT", "{}"));
+        }
+        streams.shard("throttled", null).add(ddbRecord("b1", "INSERT", "{}"));
+        EventSourceMapping esm = filterEsm();
+        esm.setBatchSize(2);
+        DynamoDbStreamsEventSourcePoller p = pollerOver(streams, esmStore);
+
+        pollOnce(p, esm);
+
+        assertEquals(List.of(List.of("a1", "a2"), List.of("a3", "a4"), List.of("a5")), batchesOf(invocations, "a"));
+        assertEquals(List.of(List.of("b1")), batchesOf(invocations, "b"));
+        assertNull(esm.getShardSequenceNumbers().get("throttled"));
+    }
+
+    /** The batches of one shard, in delivery order; shards run concurrently, so only order within a shard is fixed. */
+    private static List<List<String>> batchesOf(List<List<String>> invocations, String sequencePrefix) {
+        return invocations.stream().filter(batch -> batch.get(0).startsWith(sequencePrefix)).toList();
+    }
+
     @Test
     void bisectSplitsOnFunctionErrorEvenWithReportBatchItemFailures() throws Exception {
         stubStream("s1", "s2", "s3", "s4");
@@ -1698,7 +1766,8 @@ class DynamoDbStreamsEventSourcePollerTest {
         pollOnce(p, esm);
         pollOnce(p, esm);
 
-        assertEquals(List.of(List.of("s1", "s2", "s3", "s4"), List.of("s1", "s2")), invocations);
+        assertEquals(List.of(List.of("s1", "s2", "s3", "s4"), List.of("s1", "s2"), List.of("s3", "s4")),
+                invocations);
         assertEquals("s2", checkpoint(esm));
     }
 
@@ -2221,8 +2290,6 @@ class DynamoDbStreamsEventSourcePollerTest {
         poller.clear();
         EventSourceMapping recreated = streamsEsm("esm-new", null);
         esmStore.saveForAccount(ACCOUNT_ID, recreated);
-        // clear() forgot the in-flight poll; re-mark it so awaitPollCompleted waits for the old worker.
-        poller.activePolls.put(old.getUuid(), Boolean.TRUE);
         release.countDown();
         awaitPollCompleted(poller);
 
@@ -2249,7 +2316,6 @@ class DynamoDbStreamsEventSourcePollerTest {
         DynamoDbStreamsEventSourcePoller p = pollerOver(parentAndChild(), esmStore);
 
         pollOnce(p, esm);
-        pollOnce(p, esm);
         assertEquals(List.of(List.of("p1")), invocations,
                 "the parent stays open to the mapping until a read finds no records and no next cursor");
         pollOnce(p, esm);
@@ -2266,7 +2332,6 @@ class DynamoDbStreamsEventSourcePollerTest {
         FakeStreamReader streams = parentAndChild();
         DynamoDbStreamsEventSourcePoller p = pollerOver(streams, esmStore);
         pollOnce(p, esm);
-        pollOnce(p, esm);
 
         p.stopPolling(esm.getUuid());
         p.startPolling(esm);
@@ -2274,6 +2339,66 @@ class DynamoDbStreamsEventSourcePollerTest {
 
         verify(streams, times(3)).getShardIterator(any(), eq("parent"), any(), any());
         verify(streams, never()).getShardIterator(any(), eq("child"), any(), any());
+    }
+
+    @Test
+    void theShardsOfAMappingAreInvokedConcurrently() throws Exception {
+        FakeStreamReader streams = new FakeStreamReader(CheckpointLifetime.PROCESS);
+        streams.shard("a", null).add(ddbRecord("a1", "INSERT", "{}"));
+        streams.shard("b", null).add(ddbRecord("b1", "INSERT", "{}"));
+        stubFunction();
+        CountDownLatch bothInvoking = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        stubBlockingInvoke(bothInvoking, release, new InvokeResult());
+        EventSourceMapping esm = streamsEsm("esm-shards", null);
+        esmStore.saveForAccount(ACCOUNT_ID, esm);
+        DynamoDbStreamsEventSourcePoller p = pollerOver(streams, esmStore);
+
+        p.pollAndInvoke(esm);
+
+        assertTrue(bothInvoking.await(2, TimeUnit.SECONDS),
+                "one shard's batch waited for the other shard's invocation to return");
+        release.countDown();
+        awaitPollCompleted(p);
+        assertEquals(Map.of("a", "a1", "b", "b1"), esm.getShardSequenceNumbers());
+    }
+
+    @Test
+    void aShardGetsItsNextBatchOnlyAfterItsBatchInFlightReturns() throws Exception {
+        FakeStreamReader streams = new FakeStreamReader(CheckpointLifetime.PROCESS);
+        streams.shard("a", null).addAll(List.of(ddbRecord("a1", "INSERT", "{}"), ddbRecord("a2", "INSERT", "{}")));
+        stubFunction();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch invoking = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(executorService.invoke(any(), any(byte[].class), eq(InvocationType.RequestResponse))).thenAnswer(inv -> {
+            readRecords(inv.getArgument(1)).forEach(r -> delivered.add(r.path("dynamodb").path("SequenceNumber").asText()));
+            invoking.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return new InvokeResult();
+        });
+        EventSourceMapping esm = streamsEsm("esm-one-batch", null);
+        esm.setBatchSize(1);
+        esmStore.saveForAccount(ACCOUNT_ID, esm);
+        DynamoDbStreamsEventSourcePoller p = pollerOver(streams, esmStore);
+
+        p.pollAndInvoke(esm);
+        assertTrue(invoking.await(2, TimeUnit.SECONDS));
+        // Each tick lists the shards to its end while a1 is still being invoked.
+        for (int tick = 0; tick < 3; tick++) {
+            p.pollAndInvoke(esm);
+            long deadline = System.currentTimeMillis() + 2_000;
+            while (!p.activePolls.isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            assertTrue(p.activePolls.isEmpty(), "tick did not finish listing the shards");
+        }
+        assertEquals(List.of("a1"), delivered, "a second batch started on a shard with a batch in flight");
+
+        release.countDown();
+        awaitPollCompleted(p);
+        pollOnce(p, esm);
+        assertEquals(List.of("a1", "a2"), delivered);
     }
 
     @Test
@@ -2359,10 +2484,18 @@ class DynamoDbStreamsEventSourcePollerTest {
 
     private void awaitPollCompleted(DynamoDbStreamsEventSourcePoller poller) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 3_000;
-        while (!poller.activePolls.isEmpty() && System.currentTimeMillis() < deadline) {
+        while (!idle(poller) && System.currentTimeMillis() < deadline) {
             Thread.sleep(25);
         }
-        assertTrue(poller.activePolls.isEmpty(), "poll did not complete before the test timeout");
+        assertTrue(idle(poller), "poll did not complete before the test timeout");
+    }
+
+    /**
+     * No listing and no shard poll in flight. The listing registers each shard poll before it releases
+     * {@code activePolls}, so checking {@code activePolls} first cannot miss a shard poll it started.
+     */
+    private static boolean idle(DynamoDbStreamsEventSourcePoller poller) {
+        return poller.activePolls.isEmpty() && poller.activeShardPolls.isEmpty();
     }
 
     private JsonNode readRecords(byte[] payload) {
